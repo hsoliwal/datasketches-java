@@ -46,27 +46,32 @@ import java.lang.reflect.Array;
 import org.apache.datasketches.common.ByteArrayUtil;
 import org.apache.datasketches.common.Family;
 import org.apache.datasketches.common.SketchesArgumentException;
+import org.apache.datasketches.thetacommon.HashOperations;
 
 /**
  * CompactTupleSketches are never created directly. They are created as a result of
  * the compact() method of an UpdatableTupleSketch or as a result of the getResult()
  * method of a set operation like TupleUnion, TupleIntersection or TupleAnotB.
  * CompactTupleSketch consists of a compact list (i.e. no intervening spaces) of hash values,
- * corresponding list of Summaries, and a value for theta. The lists may or may
- * not be ordered. CompactTupleSketch is read-only.
+ * corresponding list of Summaries, and a value for theta. A CompactTupleSketch created by this
+ * library is ordered: its entries are sorted by hash value, as in C++. One deserialized from an
+ * unordered image, such as those written by earlier Java releases, keeps the order of that image.
+ * CompactTupleSketch is read-only.
  *
  * @param <S> type of Summary
  */
 public final class CompactTupleSketch<S extends Summary> extends TupleSketch<S> {
   private final long[] hashArr_;
   private S[] summaryArr_;
+  private final boolean ordered_;
 
   private enum FlagsLegacy { IS_BIG_ENDIAN, IS_EMPTY, HAS_ENTRIES, IS_THETA_INCLUDED }
 
   private enum Flags { IS_RESERVED, IS_READ_ONLY, IS_EMPTY, IS_COMPACT, IS_ORDERED }
 
   /**
-   * Create a CompactTupleSketch from correct components
+   * Create a CompactTupleSketch from correct components. The entries are sorted by hash value. If they are
+   * not already sorted, the given arrays are not changed: sorted copies are used instead.
    * @param hashArr compacted hash array
    * @param summaryArr compacted summary array
    * @param thetaLong long value of theta
@@ -78,8 +83,60 @@ public final class CompactTupleSketch<S extends Summary> extends TupleSketch<S> 
     super(thetaLong, empty, null, seedHash);
     super.thetaLong_ = thetaLong;
     super.empty_ = empty;
-    hashArr_ = hashArr;
-    summaryArr_ = summaryArr;
+    if ((hashArr == null) || (summaryArr == null) || isSorted(hashArr)) { //callers pass both or neither
+      hashArr_ = hashArr;
+      summaryArr_ = summaryArr;
+    } else {
+      hashArr_ = hashArr.clone();
+      summaryArr_ = summaryArr.clone();
+      sortByHash(hashArr_, summaryArr_, hashArr_.clone(), summaryArr_.clone(), 0, hashArr_.length);
+    }
+    ordered_ = true;
+  }
+
+  private static boolean isSorted(final long[] hashArr) {
+    for (int i = 1; i < hashArr.length; i++) {
+      if (hashArr[i - 1] > hashArr[i]) { return false; }
+    }
+    return true;
+  }
+
+  // Sorts hashArr[lo, hi) and moves the summaries with their hashes: a merge sort, with tmpHash and
+  // tmpSum as scratch space of the same length.
+  private static <T> void sortByHash(final long[] hashArr, final T[] sumArr, final long[] tmpHash,
+      final T[] tmpSum, final int lo, final int hi) {
+    if ((hi - lo) <= 16) { //insertion sort
+      for (int i = lo + 1; i < hi; i++) {
+        final long h = hashArr[i];
+        final T sm = sumArr[i];
+        int j = i - 1;
+        while ((j >= lo) && (hashArr[j] > h)) {
+          hashArr[j + 1] = hashArr[j];
+          sumArr[j + 1] = sumArr[j];
+          j--;
+        }
+        hashArr[j + 1] = h;
+        sumArr[j + 1] = sm;
+      }
+      return;
+    }
+    final int mid = (lo + hi) >>> 1;
+    sortByHash(hashArr, sumArr, tmpHash, tmpSum, lo, mid);
+    sortByHash(hashArr, sumArr, tmpHash, tmpSum, mid, hi);
+    if (hashArr[mid - 1] <= hashArr[mid]) { return; } //already in order
+    System.arraycopy(hashArr, lo, tmpHash, lo, hi - lo);
+    System.arraycopy(sumArr, lo, tmpSum, lo, hi - lo);
+    int i = lo;
+    int j = mid;
+    for (int k = lo; k < hi; k++) {
+      if ((j >= hi) || ((i < mid) && (tmpHash[i] <= tmpHash[j]))) {
+        hashArr[k] = tmpHash[i];
+        sumArr[k] = tmpSum[i++];
+      } else {
+        hashArr[k] = tmpHash[j];
+        sumArr[k] = tmpSum[j++];
+      }
+    }
   }
 
   /**
@@ -139,12 +196,17 @@ public final class CompactTupleSketch<S extends Summary> extends TupleSketch<S> 
         hashArr_ = new long[0];
         summaryArr_ = null;
       }
+      ordered_ = hashArr_.length <= 1; // the legacy format has no ordered flag
     } else { // current serial format
       checkBounds(0, (long) preambleLongs * Long.BYTES, seg.byteSize());
       final byte flags = seg.get(JAVA_BYTE, COMPACT_FLAGS_BYTE);
       final short seedHash = seg.get(JAVA_SHORT_UNALIGNED, SEED_HASH_SHORT);
       empty_ = (flags & (1 << Flags.IS_EMPTY.ordinal())) > 0;
-      if (!empty_) { checkSeedHashes(seedHash_, seedHash); } // an empty image carries zero, as in theta
+      if (empty_) {
+        checkEmptyPre0(seg.get(JAVA_LONG_UNALIGNED, 0)); // the seed hash of an empty image is ignored
+      } else {
+        checkSeedHashes(seedHash_, seedHash);
+      }
       thetaLong_ = Long.MAX_VALUE;
       int count = 0;
       if (!empty_) {
@@ -166,6 +228,32 @@ public final class CompactTupleSketch<S extends Summary> extends TupleSketch<S> 
         offset += Long.BYTES;
         offset += readSummary(seg, offset, i, count, deserializer);
       }
+      ordered_ = (count <= 1) || ((flags & (1 << Flags.IS_ORDERED.ordinal())) > 0);
+    }
+    if (thetaLong_ <= 0) {
+      throw new SketchesArgumentException("Possible corruption: theta must be greater than 0, thetaLong: "
+          + thetaLong_);
+    }
+    HashOperations.checkCompactHashes(hashArr_, hashArr_.length, thetaLong_, ordered_);
+  }
+
+  // The MASK selects which bits of the first 8 bytes of an empty image are examined.
+  // The TEST gives the required values of the examined bits; it lies within the MASK.
+  //
+  // An empty image must have
+  //  bytes: PreLongs=1, SerVer=3, Family=TUPLE(9), SketchType=CompactTupleSketch(1), byte 4 = 0 (unused);
+  //  flags: read-only, empty, compact set; reserved bits 0, 5, 6, 7 clear.
+  // The ordered flag is ignored: older Java writers omit it, C++ and Go set it.
+  // The seed hash bytes are ignored: they may be 0 or the seed hash, depending on the writer.
+  // Every Java (since 3.1.0), C++ and Go writer of this serial version writes empty images in this form.
+  static final long EMPTY_SKETCH_MASK = 0X00_00_EF_FF_FF_FF_FF_FFL;
+  static final long EMPTY_SKETCH_TEST = 0X00_00_0E_00_01_09_03_01L;
+
+  private static void checkEmptyPre0(final long pre0) {
+    if ((pre0 & EMPTY_SKETCH_MASK) != EMPTY_SKETCH_TEST) {
+      throw new SketchesArgumentException("Possible corruption: an empty CompactTupleSketch image must have "
+          + "masked Pre0 " + Long.toHexString(EMPTY_SKETCH_TEST) + ", found: "
+          + Long.toHexString(pre0 & EMPTY_SKETCH_MASK));
     }
   }
 
@@ -199,6 +287,14 @@ public final class CompactTupleSketch<S extends Summary> extends TupleSketch<S> 
   @Override
   public CompactTupleSketch<S> compact() {
     return this;
+  }
+
+  /**
+   * Returns true if the entries are sorted by hash value. A sketch with no more than one entry is ordered.
+   * @return true if the entries are sorted by hash value
+   */
+  boolean isOrdered() {
+    return ordered_;
   }
 
   long[] getHashArr() {
@@ -249,6 +345,7 @@ public final class CompactTupleSketch<S extends Summary> extends TupleSketch<S> 
         (1 << Flags.IS_COMPACT.ordinal())
       | (1 << Flags.IS_READ_ONLY.ordinal())
       | (isEmpty() ? 1 << Flags.IS_EMPTY.ordinal() : 0)
+      | (ordered_ ? 1 << Flags.IS_ORDERED.ordinal() : 0)
     );
     // an empty image carries zero, as in theta
     ByteArrayUtil.putShortLE(bytes, SEED_HASH_SHORT, isEmpty() ? 0 : seedHash_);

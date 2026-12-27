@@ -45,6 +45,7 @@ import org.apache.datasketches.common.ArrayOfItemsSerDe;
 import org.apache.datasketches.common.MemorySegmentRequest;
 import org.apache.datasketches.common.MemorySegmentStatus;
 import org.apache.datasketches.common.SketchesArgumentException;
+import org.apache.datasketches.common.SketchesStateException;
 import org.apache.datasketches.quantilescommon.QuantilesAPI;
 
 /*
@@ -81,6 +82,18 @@ import org.apache.datasketches.quantilescommon.QuantilesAPI;
  *
  * <p>The default <i>k</i> of 200 yields a "single-sided" epsilon of about 1.33% and a
  * "double-sided" (PMF) epsilon of about 1.65%, with a confidence of 99%.</p>
+ *
+ * <p><b>Memory allocation.</b> A new heap sketch does not allocate storage for items until it is first used:
+ * the first update, or the first merge of a non-empty sketch. After that, the storage grows as the sketch
+ * needs it. An {@link OutOfMemoryError} from that first allocation therefore happens in the update or merge,
+ * not when the sketch is created. Call {@link #ensureCapacity()} right after creating the sketch to allocate
+ * the storage up front instead. A sketch backed by a MemorySegment is not affected.
+ * Results and the serialized form are the same either way.</p>
+ *
+ * <p><b>Exceptions during update.</b> If an update of a single item throws because storage cannot be
+ * allocated, because the {@code MemorySegmentRequest} of a sketch backed by a MemorySegment cannot provide a
+ * larger segment, or because the comparator of an items sketch throws, the item is not added and the sketch
+ * is unchanged. Weighted and vector updates, and merges, may have applied part of their input when they throw.</p>
  *
  * @see <a href="https://datasketches.apache.org/docs/KLL/KLLSketch.html">KLL Sketch</a>
  * @see QuantilesAPI
@@ -269,6 +282,16 @@ public abstract class KllSketch implements QuantilesAPI, MemorySegmentStatus {
    */
   public abstract void merge(KllSketch other);
 
+  /**
+   * Allocates the item storage of a heap sketch now, rather than on its first update or merge.
+   * The storage is the initial capacity of <i>k</i> items. Call this right after creating the sketch to move
+   * an {@link OutOfMemoryError} from the first update or merge to this call. It has no effect if the storage
+   * already exists, and none for a sketch backed by a MemorySegment.
+   *
+   * <p>{@link #reset()} releases the storage of a heap sketch, and it is allocated again on first use.</p>
+   */
+  public void ensureCapacity() { }
+
   @Override
   public final String toString() {
     return toString(false, false);
@@ -434,7 +457,18 @@ public abstract class KllSketch implements QuantilesAPI, MemorySegmentStatus {
 
   abstract void incN(int increment);
 
-  abstract void incNumLevels();
+  /**
+   * Checks that an update adding the given number of items leaves N at most Long.MAX_VALUE.
+   * It is called before the update changes anything.
+   * @param increase the number of items the update adds, at least one
+   * @throws SketchesStateException if N would exceed Long.MAX_VALUE
+   */
+  final void checkNIncrease(final long increase) {
+    final long n = getN();
+    if (increase > (Long.MAX_VALUE - n)) {
+      throw new SketchesStateException("N would exceed Long.MAX_VALUE: " + n + " + " + increase);
+    }
+  }
 
   final boolean isCompactSingleItem() {
     return hasMemorySegment() && (sketchStructure == COMPACT_SINGLE) && (getN() == 1);

@@ -43,6 +43,9 @@ import static org.apache.datasketches.frequencies.PreambleUtil.insertPreLongs;
 import static org.apache.datasketches.frequencies.PreambleUtil.insertSerVer;
 import static org.apache.datasketches.frequencies.Util.LG_MIN_MAP_SIZE;
 import static org.apache.datasketches.frequencies.Util.SAMPLE_SIZE;
+import static org.apache.datasketches.frequencies.Util.checkCounts;
+import static org.apache.datasketches.frequencies.Util.checkLgMaxMapSize;
+import static org.apache.datasketches.frequencies.Util.checkOffset;
 import static org.apache.datasketches.frequencies.Util.checkMapSizes;
 import static org.apache.datasketches.frequencies.Util.checkStreamWeight;
 
@@ -267,6 +270,7 @@ public class FrequentItemsSketch<T> {
           "Possible Corruption: Empty flag does not match PreLongs: flags "
             + extractFlags(pre0) + ", preLongs " + preLongs);
     }
+    checkLgMaxMapSize(lgMaxMapSize);                    //Byte 3
 
     if (preLongsEq1) { //empty is determined by PreLongs
       return new FrequentItemsSketch<>(lgMaxMapSize, LG_MIN_MAP_SIZE);
@@ -291,6 +295,8 @@ public class FrequentItemsSketch<T> {
     final long[] countArray = new long[activeItems];
 
     MemorySegment.copy(srcSeg, JAVA_LONG_UNALIGNED, preBytes, countArray, 0, activeItems);
+    checkCounts(countArray, preArr[2]);
+    checkOffset(preArr[3], preArr[2]);
 
     //Get itemArray
     final int itemsOffset = preBytes + (Long.BYTES * activeItems);
@@ -730,7 +736,7 @@ public class FrequentItemsSketch<T> {
         final long est = getEstimate(iter.getKey());
         final long ub = getUpperBound(iter.getKey());
         final long lb = getLowerBound(iter.getKey());
-        if (ub >= threshold) {
+        if (ub > threshold) {
           final Row<T> row = new Row<>(iter.getKey(), est, ub, lb);
           rowList.add(row);
         }
@@ -740,7 +746,7 @@ public class FrequentItemsSketch<T> {
         final long est = getEstimate(iter.getKey());
         final long ub = getUpperBound(iter.getKey());
         final long lb = getLowerBound(iter.getKey());
-        if (lb >= threshold) {
+        if (lb > threshold) {
           final Row<T> row = new Row<>(iter.getKey(), est, ub, lb);
           rowList.add(row);
         }
