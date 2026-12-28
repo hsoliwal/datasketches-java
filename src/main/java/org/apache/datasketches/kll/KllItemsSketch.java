@@ -32,6 +32,7 @@ import java.util.Objects;
 
 import org.apache.datasketches.common.ArrayOfItemsSerDe;
 import org.apache.datasketches.common.SketchesArgumentException;
+import org.apache.datasketches.common.SketchesStateException;
 import org.apache.datasketches.common.Util;
 import org.apache.datasketches.quantilescommon.GenericPartitionBoundaries;
 import org.apache.datasketches.quantilescommon.ItemsSketchSortedView;
@@ -69,6 +70,7 @@ public abstract class KllItemsSketch<T> extends KllSketch implements QuantilesGe
    * Create a new heap instance of this sketch with the default <em>k = 200</em>.
    * The default <em>k</em> = 200 results in a normalized rank error of about
    * 1.65%. Larger K will have smaller error but the sketch will be larger (and slower).
+   * The sketch allocates its item storage on first use; see {@link KllSketch#ensureCapacity()}.
    * @param comparator to compare items
    * @param serDe Serializer / deserializer for an array of items, <i>T[]</i>.
    * @param <T> The sketch data type.
@@ -85,6 +87,7 @@ public abstract class KllItemsSketch<T> extends KllSketch implements QuantilesGe
    * <em>k</em> can be between DEFAULT_M and 65535, inclusive.
    * The default <em>k</em> = 200 results in a normalized rank error of about
    * 1.65%. Larger K will have smaller error but the sketch will be larger (and slower).
+   * The sketch allocates its item storage on first use; see {@link KllSketch#ensureCapacity()}.
    * @param k parameter that controls size of the sketch and accuracy of estimates.
    * @param comparator to compare items
    * @param serDe Serializer / deserializer for items of type <i>T</i> and <i>T[]</i>.
@@ -267,6 +270,7 @@ public abstract class KllItemsSketch<T> extends KllSketch implements QuantilesGe
     if (this == other) { throw new SketchesArgumentException(SELF_MERGE_MSG); }
     final KllItemsSketch<T> othItmSk = (KllItemsSketch<T>)other;
     if (othItmSk.isEmpty()) { return; }
+    ensureCapacity(); //first use allocates, before anything changes
     KllItemsHelper.mergeItemImpl(this, othItmSk, comparator);
     itemsSV = null;
   }
@@ -282,7 +286,8 @@ public abstract class KllItemsSketch<T> extends KllSketch implements QuantilesGe
     setLevelsArray(new int[] {k, k});
     setMinItem(null);
     setMaxItem(null);
-    setItemsArray(new Object[k]);
+    //a heap sketch releases its storage and allocates it again on first use
+    setItemsArray(null);
     itemsSV = null;
   }
 
@@ -305,10 +310,17 @@ public abstract class KllItemsSketch<T> extends KllSketch implements QuantilesGe
     return KllHelper.toStringImpl(sketch, withLevels, withLevelsAndItems);
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * @throws SketchesStateException if N is already {@link Long#MAX_VALUE}. The sketch is unchanged.
+   */
   @Override
   public void update(final T item) {
     if (item == null) { return; } //ignore
     if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
+    checkNIncrease(1); //before anything changes
+    ensureCapacity(); //first use allocates, before anything changes
     KllItemsHelper.updateItem(this, item);
     itemsSV = null;
   }
@@ -317,11 +329,14 @@ public abstract class KllItemsSketch<T> extends KllSketch implements QuantilesGe
    * Weighted update. Updates this sketch with the given item the number of times specified by the given integer weight.
    * @param item the item to be repeated. NaNs are ignored.
    * @param weight the number of times the update of item is to be repeated. It must be &ge; one.
+   * @throws SketchesStateException if the update would take N past {@link Long#MAX_VALUE}. The sketch is unchanged.
    */
   public void update(final T item, final long weight) {
     if (item == null) { return; } //ignore
     if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
     if (weight < 1L) { throw new SketchesArgumentException("Weight is less than one."); }
+    checkNIncrease(weight); //before anything changes
+    ensureCapacity(); //first use allocates, before anything changes
     if (weight == 1L) { KllItemsHelper.updateItem(this, item); }
     else { KllItemsHelper.updateItem(this, item, weight); }
     itemsSV = null;
@@ -372,10 +387,6 @@ public abstract class KllItemsSketch<T> extends KllSketch implements QuantilesGe
     throw new SketchesArgumentException(UNSUPPORTED_MSG);
   }
 
-  @Override
-  void incNumLevels() {
-    //this is not used and must be a no-op.
-  }
 
   abstract void setItemsArray(Object[] ItemsArr);
 
@@ -393,16 +404,6 @@ public abstract class KllItemsSketch<T> extends KllSketch implements QuantilesGe
   @Override
   void setMemorySegment(final MemorySegment wseg) {
     throw new SketchesArgumentException(UNSUPPORTED_MSG + "Sketch not writable.");
-  }
-
-  void updateMinMax(final T item) {
-    if (isEmpty()) {
-      setMinItem(item);
-      setMaxItem(item);
-    } else {
-      setMinItem(Util.minT(getMinItem(), item, comparator));
-      setMaxItem(Util.maxT(getMaxItem(), item, comparator));
-    }
   }
 
   private final ItemsSketchSortedView<T> refreshSortedView() {

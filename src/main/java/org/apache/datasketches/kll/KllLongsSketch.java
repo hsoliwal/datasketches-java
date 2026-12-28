@@ -32,6 +32,7 @@ import java.util.Objects;
 import org.apache.datasketches.common.ArrayOfItemsSerDe;
 import org.apache.datasketches.common.MemorySegmentRequest;
 import org.apache.datasketches.common.SketchesArgumentException;
+import org.apache.datasketches.common.SketchesStateException;
 import org.apache.datasketches.quantilescommon.LongsSketchSortedView;
 import org.apache.datasketches.quantilescommon.QuantileSearchCriteria;
 import org.apache.datasketches.quantilescommon.QuantilesLongsAPI;
@@ -68,6 +69,7 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
    * Create a new heap instance of this sketch with the default <em>k = 200</em>.
    * The default <em>k</em> = 200 results in a normalized rank error of about
    * 1.65%. Larger K will have smaller error but the sketch will be larger (and slower).
+   * The sketch allocates its item storage on first use; see {@link KllSketch#ensureCapacity()}.
    * @return new KllLongsSketch on the Java heap.
    */
   public static KllLongsSketch newHeapInstance() {
@@ -79,6 +81,7 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
    * <em>k</em> can be between 8, inclusive, and 65535, inclusive.
    * The default <em>k</em> = 200 results in a normalized rank error of about
    * 1.65%. Larger K will have smaller error but the sketch will be larger (and slower).
+   * The sketch allocates its item storage on first use; see {@link KllSketch#ensureCapacity()}.
    * @param k parameter that controls size of the sketch and accuracy of estimates.
    * @return new KllLongsSketch on the Java heap.
    */
@@ -117,10 +120,12 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
   //Factory to create an heap instance from a MemorySegment image
 
   /**
-   * Factory heapify takes a compact sketch image in MemorySegment and instantiates an on-heap sketch.
+   * Factory heapify takes a sketch image in MemorySegment, in either the compact or the updatable form,
+   * and instantiates an on-heap sketch.
    * The resulting sketch will not retain any link to the source MemorySegment.
-   * @param srcSeg a compact MemorySegment image of a sketch serialized by this sketch.
+   * @param srcSeg a compact or updatable MemorySegment image of a sketch serialized by this sketch.
    * @return a heap-based sketch based on the given MemorySegment.
+   * @throws SketchesArgumentException if the image is not a valid image of this sketch
    */
   public static KllLongsSketch heapify(final MemorySegment srcSeg) {
     Objects.requireNonNull(srcSeg, "Parameter 'srcSeg' must not be null");
@@ -268,7 +273,7 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
   @Override
   public QuantilesLongsSketchIterator iterator() {
     return new KllLongsSketchIterator(
-        getLongItemsArray(), getLevelsArray(SketchStructure.UPDATABLE), getNumLevels());
+        isEmpty() ? new long[0] : getLongItemsArray(), getLevelsArray(SketchStructure.UPDATABLE), getNumLevels());
   }
 
   @Override
@@ -277,6 +282,7 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
     if (this == other) { throw new SketchesArgumentException(SELF_MERGE_MSG); }
     final KllLongsSketch otherLngSk = (KllLongsSketch)other;
     if (otherLngSk.isEmpty()) { return; }
+    ensureCapacity(); //first use allocates, before anything changes
     KllLongsHelper.mergeLongsImpl(this, otherLngSk);
     longsSV = null;
   }
@@ -297,7 +303,8 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
     setLevelsArray(new int[] {k, k});
     setMinItem(Long.MAX_VALUE);
     setMaxItem(Long.MIN_VALUE);
-    setLongItemsArray(new long[k]);
+    //a heap sketch releases its storage and allocates it again on first use
+    setLongItemsArray(hasMemorySegment() ? new long[k] : null);
     longsSV = null;
   }
 
@@ -319,17 +326,23 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
 
   //SINGLE UPDATE
 
+  /**
+   * {@inheritDoc}
+   *
+   * @throws SketchesStateException if N is already {@link Long#MAX_VALUE}. The sketch is unchanged.
+   */
   @Override
   public void update(final long item) {
     // Align with KllDoublesSketch
     if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
+    checkNIncrease(1); //before anything changes
+    ensureCapacity(); //first use allocates, before anything changes
     updateLong(this, item);
     longsSV = null;
   }
 
   //Also Called from KllLongsHelper::merge
   static void updateLong(final KllLongsSketch lngSk, final long item) {
-    lngSk.updateMinMax(item);
     int freeSpace = lngSk.levelsArr[0];
     assert (freeSpace >= 0);
     if (freeSpace == 0) {
@@ -337,6 +350,8 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
       freeSpace = lngSk.levelsArr[0];
       assert (freeSpace > 0);
     }
+    //min and max change only after the compression, which may fail, has succeeded
+    lngSk.updateMinMax(item);
     lngSk.incN(1);
     lngSk.setLevelZeroSorted(false);
     final int nextPos = freeSpace - 1;
@@ -364,11 +379,14 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
    * Weighted update. Updates this sketch with the given item the number of times specified by the given integer weight.
    * @param item the item to be repeated.
    * @param weight the number of times the update of item is to be repeated. It must be &ge; one.
+   * @throws SketchesStateException if the update would take N past {@link Long#MAX_VALUE}. The sketch is unchanged.
    */
   public void update(final long item, final long weight) {
     //
     if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
     if (weight < 1L) { throw new SketchesArgumentException("Weight is less than one."); }
+    checkNIncrease(weight); //before anything changes
+    ensureCapacity(); //first use allocates, before anything changes
     if (weight == 1L) { updateLong(this, item); }
     else if (weight < levelsArr[0]) {
       for (int i = 0; i < (int)weight; i++) { updateLong(this, item); }
@@ -387,10 +405,14 @@ public abstract class KllLongsSketch extends KllSketch implements QuantilesLongs
    * @param items the vector of items
    * @param offset the starting index of the items[] array
    * @param length the number of items
+   * @throws SketchesStateException if N plus length, NaNs included, would exceed {@link Long#MAX_VALUE}.
+   * The sketch is unchanged.
    */
   public void update(final long[] items, final int offset, final int length) {
     if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
     if (length == 0) { return; }
+    checkNIncrease(length); //before anything changes
+    ensureCapacity(); //first use allocates, before anything changes
       updateLong(items, offset, length);
       longsSV = null;
   }

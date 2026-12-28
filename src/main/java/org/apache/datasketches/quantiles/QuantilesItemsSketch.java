@@ -70,6 +70,12 @@ import org.apache.datasketches.quantilescommon.QuantilesGenericSketchIteratorAPI
  * <p>The size of an QuantilesItemsSketch is very dependent on the size of the generic Items input into the sketch,
  * so there is no comparable size table as there is for the QuantilesDoublesSketch.</p>
  *
+ * <p><b>Exceptions during update.</b> If {@link #update(Object)} throws an {@code OutOfMemoryError},
+ * the item is not added and the sketch is unchanged. The same holds if the comparator throws while
+ * the item is compared with the minimum and maximum items, or while the full base buffer is sorted.
+ * If the comparator throws while sorted levels are being merged, or does not impose a consistent
+ * total order, the state of the sketch is undefined.</p>
+ *
  * @see QuantilesAPI
  *
  * @param <T> The sketch item data type.
@@ -213,6 +219,7 @@ public final class QuantilesItemsSketch<T> implements QuantilesGenericAPI<T> {
 
     //Not empty, must have valid preamble + min, max
     final long n = extractN(srcSeg);
+    ClassicUtil.checkN(n);
 
     //can't check the exact MemorySegment capacity here, not enough information
     final int extra = 2; //for min, max
@@ -220,7 +227,7 @@ public final class QuantilesItemsSketch<T> implements QuantilesGenericAPI<T> {
     //No serialized item takes less than one bit (booleans are packed 8 per byte),
     //so the image bounds the number of items before the buffer is allocated.
     final long itemsBytes = segCapBytes - ((long) preambleLongs * Long.BYTES);
-    if ((n < 0) || ((long) numSegItems > (8L * itemsBytes))) {
+    if ((long) numSegItems > (8L * itemsBytes)) {
       throw new SketchesArgumentException("Possible corruption: n = " + n + " requires " + numSegItems
           + " items, but only " + itemsBytes + " bytes remain");
     }
@@ -403,6 +410,7 @@ public final class QuantilesItemsSketch<T> implements QuantilesGenericAPI<T> {
 
   /**
    * Gets the approximate <em>k</em> to use given epsilon, the normalized rank error.
+   * The result is rounded up to a power of 2, as these sketches require.
    * @param epsilon the normalized rank error between zero and one.
    * @param pmf if true, this function returns <em>k</em> assuming the input epsilon
    * is the desired "double-sided" epsilon for the getPMF() function. Otherwise, this function
@@ -541,17 +549,24 @@ public final class QuantilesItemsSketch<T> implements QuantilesGenericAPI<T> {
     // this method only uses the base buffer part of the combined buffer
 
     if (item == null) { return; }
-    if ((maxItem_ == null) || (comparator_.compare(item, maxItem_) > 0)) { maxItem_ = item; }
-    if ((minItem_ == null) || (comparator_.compare(item, minItem_) < 0)) { minItem_ = item; }
+    final long newN = ClassicUtil.updatedN(n_); //check before anything changes
+    //compare first, but change nothing until the item has been fully processed,
+    //so that an exception leaves the sketch as it was
+    final boolean isNewMax = (maxItem_ == null) || (comparator_.compare(item, maxItem_) > 0);
+    final boolean isNewMin = (minItem_ == null) || (comparator_.compare(item, minItem_) < 0);
 
     if ((baseBufferCount_ + 1) > combinedBufferItemCapacity_) {
       QuantilesItemsSketch.growBaseBuffer(this);
     }
-    combinedBuffer_[baseBufferCount_++] = item;
-    n_++;
-    if (baseBufferCount_ == (2 * k_)) {
-      ItemsUtil.processFullBaseBuffer(this);
+    combinedBuffer_[baseBufferCount_] = item; //not counted yet
+    if ((baseBufferCount_ + 1) == (2 * k_)) {
+      ItemsUtil.processFullBaseBuffer(this, newN); //empties the base buffer
+    } else {
+      baseBufferCount_++;
     }
+    n_ = newN;
+    if (isNewMax) { maxItem_ = item; }
+    if (isNewMin) { minItem_ = item; }
     classicQisSV = null;
   }
 

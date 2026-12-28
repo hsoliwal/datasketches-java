@@ -30,7 +30,6 @@ import static org.apache.datasketches.kll.KllPreambleUtil.getMemorySegmentLevelZ
 import static org.apache.datasketches.kll.KllPreambleUtil.getMemorySegmentM;
 import static org.apache.datasketches.kll.KllPreambleUtil.getMemorySegmentMinK;
 import static org.apache.datasketches.kll.KllPreambleUtil.getMemorySegmentN;
-import static org.apache.datasketches.kll.KllPreambleUtil.getMemorySegmentNumLevels;
 import static org.apache.datasketches.kll.KllPreambleUtil.setMemorySegmentFamilyID;
 import static org.apache.datasketches.kll.KllPreambleUtil.setMemorySegmentK;
 import static org.apache.datasketches.kll.KllPreambleUtil.setMemorySegmentLevelZeroSortedFlag;
@@ -317,12 +316,6 @@ class KllDirectFloatsSketch extends KllFloatsSketch {
     setMemorySegmentN(wseg, getMemorySegmentN(wseg) + increment);
   }
 
-  @Override
-  void incNumLevels() {
-    if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
-    int numLevels = getMemorySegmentNumLevels(wseg);
-    setMemorySegmentNumLevels(wseg, ++numLevels);
-  }
 
   @Override
   boolean isLevelZeroSorted() {

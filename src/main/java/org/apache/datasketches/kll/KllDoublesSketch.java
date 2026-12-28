@@ -32,6 +32,7 @@ import java.util.Objects;
 import org.apache.datasketches.common.ArrayOfItemsSerDe;
 import org.apache.datasketches.common.MemorySegmentRequest;
 import org.apache.datasketches.common.SketchesArgumentException;
+import org.apache.datasketches.common.SketchesStateException;
 import org.apache.datasketches.quantilescommon.DoublesSketchSortedView;
 import org.apache.datasketches.quantilescommon.QuantileSearchCriteria;
 import org.apache.datasketches.quantilescommon.QuantilesDoublesAPI;
@@ -68,6 +69,7 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
    * Create a new heap instance of this sketch with the default <em>k = 200</em>.
    * The default <em>k</em> = 200 results in a normalized rank error of about
    * 1.65%. Larger K will have smaller error but the sketch will be larger (and slower).
+   * The sketch allocates its item storage on first use; see {@link KllSketch#ensureCapacity()}.
    * @return new KllDoublesSketch on the Java heap.
    */
   public static KllDoublesSketch newHeapInstance() {
@@ -79,6 +81,7 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
    * <em>k</em> can be between 8, inclusive, and 65535, inclusive.
    * The default <em>k</em> = 200 results in a normalized rank error of about
    * 1.65%. Larger K will have smaller error but the sketch will be larger (and slower).
+   * The sketch allocates its item storage on first use; see {@link KllSketch#ensureCapacity()}.
    * @param k parameter that controls size of the sketch and accuracy of estimates.
    * @return new KllDoublesSketch on the Java heap.
    */
@@ -117,10 +120,12 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
   //Factory to create an heap instance from a MemorySegment image
 
   /**
-   * Factory heapify takes a compact sketch image in MemorySegment and instantiates an on-heap sketch.
+   * Factory heapify takes a sketch image in MemorySegment, in either the compact or the updatable form,
+   * and instantiates an on-heap sketch.
    * The resulting sketch will not retain any link to the source MemorySegment.
-   * @param srcSeg a compact MemorySegment image of a sketch serialized by this sketch.
+   * @param srcSeg a compact or updatable MemorySegment image of a sketch serialized by this sketch.
    * @return a heap-based sketch based on the given MemorySegment.
+   * @throws SketchesArgumentException if the image is not a valid image of this sketch
    */
   public static KllDoublesSketch heapify(final MemorySegment srcSeg) {
     Objects.requireNonNull(srcSeg, "Parameter 'srcSeg' must not be null");
@@ -268,7 +273,7 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
   @Override
   public QuantilesDoublesSketchIteratorAPI iterator() {
     return new KllDoublesSketchIterator(
-        getDoubleItemsArray(), getLevelsArray(SketchStructure.UPDATABLE), getNumLevels());
+        isEmpty() ? new double[0] : getDoubleItemsArray(), getLevelsArray(SketchStructure.UPDATABLE), getNumLevels());
   }
 
   @Override
@@ -277,6 +282,7 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
     if (this == other) { throw new SketchesArgumentException(SELF_MERGE_MSG); }
     final KllDoublesSketch othDblSk = (KllDoublesSketch)other;
     if (othDblSk.isEmpty()) { return; }
+    ensureCapacity(); //first use allocates, before anything changes
     KllDoublesHelper.mergeDoubleImpl(this, othDblSk);
     doublesSV = null;
   }
@@ -297,7 +303,8 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
     setLevelsArray(new int[] {k, k});
     setMinItem(Double.NaN);
     setMaxItem(Double.NaN);
-    setDoubleItemsArray(new double[k]);
+    //a heap sketch releases its storage and allocates it again on first use
+    setDoubleItemsArray(hasMemorySegment() ? new double[k] : null);
     doublesSV = null;
   }
 
@@ -319,17 +326,23 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
 
   //SINGLE UPDATE
 
+  /**
+   * {@inheritDoc}
+   *
+   * @throws SketchesStateException if N is already {@link Long#MAX_VALUE}. The sketch is unchanged.
+   */
   @Override
   public void update(final double item) {
     if (Double.isNaN(item)) { return; } //ignore
     if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
+    checkNIncrease(1); //before anything changes
+    ensureCapacity(); //first use allocates, before anything changes
     updateDouble(this, item);
     doublesSV = null;
   }
 
   //Also Called from KllDoublesHelper::merge
   static void updateDouble(final KllDoublesSketch dblSk, final double item) {
-    dblSk.updateMinMax(item);
     int freeSpace = dblSk.levelsArr[0];
     assert (freeSpace >= 0);
     if (freeSpace == 0) {
@@ -337,6 +350,8 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
       freeSpace = dblSk.levelsArr[0];
       assert (freeSpace > 0);
     }
+    //min and max change only after the compression, which may fail, has succeeded
+    dblSk.updateMinMax(item);
     dblSk.incN(1);
     dblSk.setLevelZeroSorted(false);
     final int nextPos = freeSpace - 1;
@@ -364,11 +379,14 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
    * Weighted update. Updates this sketch with the given item the number of times specified by the given integer weight.
    * @param item the item to be repeated. NaNs are ignored.
    * @param weight the number of times the update of item is to be repeated. It must be &ge; one.
+   * @throws SketchesStateException if the update would take N past {@link Long#MAX_VALUE}. The sketch is unchanged.
    */
   public void update(final double item, final long weight) {
     if (Double.isNaN(item)) { return; } //ignore
     if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
     if (weight < 1L) { throw new SketchesArgumentException("Weight is less than one."); }
+    checkNIncrease(weight); //before anything changes
+    ensureCapacity(); //first use allocates, before anything changes
     if (weight == 1L) { updateDouble(this, item); }
     else if (weight < levelsArr[0]) {
       for (int i = 0; i < (int)weight; i++) { updateDouble(this, item); }
@@ -389,10 +407,14 @@ public abstract class KllDoublesSketch extends KllSketch implements QuantilesDou
    * @param items the vector of items
    * @param offset the starting index of the items[] array
    * @param length the number of items
+   * @throws SketchesStateException if N plus length, NaNs included, would exceed {@link Long#MAX_VALUE}.
+   * The sketch is unchanged.
    */
   public void update(final double[] items, final int offset, final int length) {
     if (readOnly) { throw new SketchesArgumentException(TGT_IS_READ_ONLY_MSG); }
     if (length == 0) { return; }
+    checkNIncrease(length); //before anything changes
+    ensureCapacity(); //first use allocates, before anything changes
     if (!hasNaN(items, offset, length)) {
       updateDouble(items, offset, length); //fast path
       doublesSV = null;

@@ -34,6 +34,66 @@ import org.testng.annotations.Test;
 public class TDigestDoubleTest {
 
   @Test
+  public void centroidIterator() {
+    for (final int n : new int[] {0, 1, 2, 100, 10_000}) {
+      final TDigestDouble td = new TDigestDouble((short) 100);
+      for (int i = 0; i < n; i++) { td.update((i * 7919L) % 10_007); }
+      final TDigestDoubleIterator it = td.iterator();
+      final long total = td.getTotalWeight();
+      for (int i = 0; i < 1000; i++) { td.update(-i); } //does not affect the iterator
+      long weight = 0;
+      double previous = Double.NEGATIVE_INFINITY;
+      while (it.next()) {
+        assertTrue(it.getMean() >= previous);
+        assertTrue(it.getMean() >= 0);
+        assertTrue(it.getWeight() > 0);
+        previous = it.getMean();
+        weight += it.getWeight();
+      }
+      assertEquals(weight, total);
+      assertEquals(total, n);
+      assertFalse(it.next());
+    }
+  }
+
+  @Test
+  public void centroidIteratorDoesNotChangeTheSketch() {
+    final TDigestDouble td = new TDigestDouble((short) 100);
+    final TDigestDouble same = new TDigestDouble((short) 100);
+    for (int i = 0; i < 10_000; i++) {
+      final double value = (i * 7919L) % 10_007;
+      td.update(value);
+      same.update(value);
+      if ((i % 97) == 0) {
+        final String before = td.toString(true);
+        td.iterator();
+        assertEquals(td.toString(true), before);
+      }
+    }
+    //the iterator returns the centroids that are serialized
+    final TDigestDoubleIterator it = td.iterator();
+    final byte[] bytes = td.toByteArray();
+    assertEquals(bytes, same.toByteArray());
+    final MemorySegment seg = MemorySegment.ofArray(bytes);
+    long offset = 32;
+    while (it.next()) {
+      assertEquals(it.getMean(), seg.get(ValueLayout.JAVA_DOUBLE_UNALIGNED, offset));
+      assertEquals(it.getWeight(), seg.get(ValueLayout.JAVA_LONG_UNALIGNED, offset + 8));
+      offset += 16;
+    }
+    assertEquals(offset, bytes.length);
+  }
+
+  @Test
+  public void serializedSize() {
+    final TDigestDouble td = new TDigestDouble((short) 100);
+    for (int i = 0; i < 2000; i++) {
+      if ((i < 3) || ((i % 97) == 0)) { assertEquals(td.getSerializedSizeBytes(), td.toByteArray().length); }
+      td.update(i);
+    }
+  }
+
+  @Test
   public void empty() {
     final TDigestDouble td = new TDigestDouble((short) 100);
     assertTrue(td.isEmpty());
@@ -387,6 +447,31 @@ public class TDigestDoubleTest {
       assertTrue(quantile >= previous, "quantile not monotonic: " + quantile + " after " + previous);
       assertTrue(quantile <= td.getMaxValue(), "quantile above max: " + quantile);
       previous = quantile;
+    }
+  }
+
+  @Test
+  public void ranksAndQuantilesNearDoubleLimits() {
+    //centroid means of opposite signs near the largest double: their difference is not finite
+    for (final double v : new double[] {Double.MAX_VALUE / 2, Double.MAX_VALUE}) {
+      final TDigestDouble td = new TDigestDouble((short) 100);
+      final TDigestDouble other = new TDigestDouble((short) 100);
+      for (int i = 0; i < 100_000; i++) {
+        td.update(((i % 2) == 0) ? v : -v);
+        other.update(((i % 3) == 0) ? v : -v);
+      }
+      td.merge(other);
+      final TDigestDouble copy = TDigestDouble.heapify(MemorySegment.ofArray(td.toByteArray()));
+      for (final TDigestDouble t : new TDigestDouble[] {td, copy}) {
+        for (int j = 0; j <= 20; j++) {
+          final double q = t.getQuantile(j / 20.0);
+          assertTrue(Double.isFinite(q), "quantile " + q);
+        }
+        for (final double x : new double[] {-v, -v / 3, -1, 0, 1, v / 3, v}) {
+          final double r = t.getRank(x);
+          assertTrue((r >= 0) && (r <= 1), "rank of " + x + ": " + r);
+        }
+      }
     }
   }
 }

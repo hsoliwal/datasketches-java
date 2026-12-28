@@ -31,7 +31,9 @@ import static org.testng.Assert.fail;
 
 import java.lang.foreign.MemorySegment;
 
+import org.apache.datasketches.common.ArrayOfBooleansSerDe;
 import org.apache.datasketches.common.ArrayOfLongsSerDe;
+import org.apache.datasketches.common.ArrayOfNumbersSerDe;
 import org.apache.datasketches.common.ArrayOfStringsSerDe;
 import org.apache.datasketches.common.Family;
 import org.apache.datasketches.common.ResizeFactor;
@@ -41,6 +43,44 @@ import org.testng.annotations.Test;
 
 public class VarOptItemsSketchTest {
   static final double EPS = 1e-10;
+
+  @Test
+  public void updateWithoutWeight() {
+    final VarOptItemsSketch<Long> sketch = VarOptItemsSketch.newInstance(10);
+    for (long i = 0; i < 10; i++) { sketch.update(i); }
+    final VarOptItemsSamples<Long> samples = sketch.getSketchSamples();
+    for (int i = 0; i < 10; i++) { assertEquals(samples.weights(i), 1.0); }
+    for (long i = 10; i < 1000; i++) { sketch.update(i); }
+    assertEquals(sketch.getN(), 1000);
+    assertEquals(sketch.estimateSubsetSum(_ -> true).getEstimate(), 1000.0, 1e-9);
+  }
+
+  @Test
+  public void serializedSize() {
+    final ArrayOfStringsSerDe strings = new ArrayOfStringsSerDe();
+    final ArrayOfBooleansSerDe booleans = new ArrayOfBooleansSerDe();
+    final ArrayOfNumbersSerDe numbers = new ArrayOfNumbersSerDe();
+    for (final int n : new int[] {0, 1, 9, 10, 11, 500}) {
+      for (final boolean heavy : new boolean[] {false, true}) {
+        final VarOptItemsSketch<String> sk = VarOptItemsSketch.newInstance(10);
+        final VarOptItemsSketch<String> gadget = VarOptItemsSketch.newInstanceAsGadget(10);
+        final VarOptItemsSketch<Boolean> bits = VarOptItemsSketch.newInstance(10);
+        final VarOptItemsSketch<Number> mixed = VarOptItemsSketch.newInstance(10);
+        for (int i = 0; i < n; i++) {
+          final double weight = heavy && (i < 3) ? 1e6 : 1.0;
+          sk.update("item é " + (i * i), weight);
+          gadget.update("item " + i, weight, (i % 2) == 0);
+          bits.update((i % 3) == 0, weight);
+          mixed.update((i % 2) == 0 ? Integer.valueOf(i) : Double.valueOf(i), weight);
+        }
+        assertEquals(sk.getSerializedSizeBytes(strings), sk.toByteArray(strings).length);
+        assertEquals(gadget.getSerializedSizeBytes(strings), gadget.toByteArray(strings).length);
+        assertEquals(bits.getSerializedSizeBytes(booleans), bits.toByteArray(booleans).length);
+        assertEquals(mixed.getSerializedSizeBytes(numbers, Number.class),
+            mixed.toByteArray(numbers, Number.class).length);
+      }
+    }
+  }
 
   @Test(expectedExceptions = SketchesArgumentException.class)
   public void checkInvalidK() {
@@ -534,6 +574,22 @@ public class VarOptItemsSketchTest {
     assertEquals(sketch.getTotalWtR(), totalWeight);
   }
 
+  // Here the lightest item in H and tau can be equal except for rounding, which update() must accept.
+  @Test
+  public void checkMinWeightEqualToTau() {
+    for (int t = 0; t < 100; t++) {
+      final VarOptItemsSketch<Long> sketch = VarOptItemsSketch.newInstance(8);
+      double weight = 0;
+      for (long i = 0; i < 200; i++) {
+        final double w = 0.1 + (0.1 * (i % 7));
+        sketch.update(i, w);
+        weight += w;
+      }
+      assertEquals(sketch.getN(), 200);
+      assertEquals(sketch.estimateSubsetSum(_ -> true).getEstimate(), weight, EPS * weight);
+    }
+  }
+
   @Test
   public void checkReset() {
     final int k = 25;
@@ -624,14 +680,13 @@ public class VarOptItemsSketchTest {
       totalWeight += 1.0 * i;
     }
 
+    // these hold for every random outcome; checkSubsetSumErrorAndBounds checks the accuracy
     ss = sketch.estimateSubsetSum(item -> item < 0);
+    assertTrue(ss.getLowerBound() >= 0.0);
     assertTrue(ss.getEstimate() >= ss.getLowerBound());
     assertTrue(ss.getEstimate() <= ss.getUpperBound());
-
-    // allow pretty generous bounds when testing
-    assertTrue(ss.getLowerBound() < (totalWeight / 1.4));
-    assertTrue(ss.getUpperBound() > (totalWeight / 2.6));
-    assertEquals(ss.getTotalSketchWeight(), totalWeight);
+    assertTrue(ss.getUpperBound() <= (totalWeight * (1.0 + EPS)));
+    assertEquals(ss.getTotalSketchWeight(), totalWeight, totalWeight * EPS);
 
     // for good measure, test a different type
     final VarOptItemsSketch<Boolean> boolSketch = VarOptItemsSketch.newInstance(k);
@@ -645,6 +700,31 @@ public class VarOptItemsSketchTest {
     assertTrue(ss.getEstimate() == ss.getLowerBound());
     assertTrue(ss.getEstimate() == ss.getUpperBound());
     assertTrue(ss.getEstimate() < totalWeight); // exact mode, so know it must be strictly less
+  }
+
+  @Test
+  public void checkSubsetSumErrorAndBounds() {
+    // The estimate of one small sketch varies too much for a tight check that never fails by chance, so
+    // check many independent sketches. Half of the total weight of 132 is in the subset.
+    // Measured over 20 million sketches: the estimate has mean 66.0 and standard deviation 14.25,
+    // and the bounds contain the true sum 98.5% of the time.
+    // For 2000 sketches the standard error of the mean is 0.32, and that of the coverage is 0.27%.
+    // The limits below are more than 9 standard errors away, so a correct sketch does not fail by chance.
+    final int k = 10;
+    final int numSketches = 2000;
+    final double subsetWeight = 66.0;
+    double sumOfEstimates = 0;
+    int numCovered = 0;
+    for (int t = 0; t < numSketches; ++t) {
+      final VarOptItemsSketch<Long> sketch = VarOptItemsSketch.newInstance(k);
+      for (long i = 1; i <= (k + 1); ++i) { sketch.update(i, 1.0 * i); }
+      for (long i = 1; i <= (k + 1); ++i) { sketch.update(-i, 1.0 * i); }
+      final SampleSubsetSummary ss = sketch.estimateSubsetSum(item -> item < 0);
+      sumOfEstimates += ss.getEstimate();
+      if ((ss.getLowerBound() <= subsetWeight) && (subsetWeight <= ss.getUpperBound())) { ++numCovered; }
+    }
+    assertEquals(sumOfEstimates / numSketches, subsetWeight, 3.0);
+    assertTrue(numCovered >= (0.96 * numSketches), "covered " + numCovered + " of " + numSketches);
   }
 
 
