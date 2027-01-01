@@ -19,6 +19,7 @@
 
 package org.apache.datasketches.count;
 
+import static org.apache.datasketches.common.Util.LS;
 import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 import static java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED;
 import static org.apache.datasketches.hash.XxHash64.hash;
@@ -30,6 +31,7 @@ import java.util.Random;
 
 import org.apache.datasketches.common.Family;
 import org.apache.datasketches.common.SketchesArgumentException;
+import org.apache.datasketches.common.SketchesStateException;
 import org.apache.datasketches.common.SketchesException;
 import org.apache.datasketches.common.Util;
 import org.apache.datasketches.common.positional.PositionalSegment;
@@ -61,7 +63,8 @@ public class CountMinSketch {
   private final int numBuckets_;
   private final long seed_;
   private final long[] hashSeeds_;
-  private final long[] sketchArray_;
+  private final int sketchArraySize_;
+  private long[] sketchArray_; // null until the first update or merge, so an empty sketch costs no memory
   private long totalWeight_;
 
   // Thread-local MemorySegment to avoid allocations in hot paths with explicit endianness control
@@ -155,7 +158,8 @@ public class CountMinSketch {
     numBuckets_ = numBuckets;
     seed_ = seed;
     hashSeeds_ = new long[numHashes];
-    sketchArray_ = new long[(int) totalSize];
+    sketchArraySize_ = (int) totalSize;
+    sketchArray_ = null;
     totalWeight_ = 0;
 
     if (serialVersion == SERIAL_VERSION_1) {
@@ -232,32 +236,72 @@ public class CountMinSketch {
    * Returns the number of hash functions used in this sketch.
    * @return The number of hash functions.
    */
-  public byte getNumHashes_() {
+  public byte getNumHashes() {
     return numHashes_;
+  }
+
+  /**
+   * Returns the same as {@link #getNumHashes()}.
+   * @return the same as {@link #getNumHashes()}
+   * @deprecated use {@link #getNumHashes()}
+   */
+  @Deprecated
+  public byte getNumHashes_() {
+    return getNumHashes();
   }
 
   /**
    * Returns the number of buckets per hash function.
    * @return The number of buckets.
    */
-  public int getNumBuckets_() {
+  public int getNumBuckets() {
     return numBuckets_;
+  }
+
+  /**
+   * Returns the same as {@link #getNumBuckets()}.
+   * @return the same as {@link #getNumBuckets()}
+   * @deprecated use {@link #getNumBuckets()}
+   */
+  @Deprecated
+  public int getNumBuckets_() {
+    return getNumBuckets();
   }
 
   /**
    * Returns the hash seed used by this sketch.
    * @return The seed value.
    */
-  public long getSeed_() {
+  public long getSeed() {
     return seed_;
+  }
+
+  /**
+   * Returns the same as {@link #getSeed()}.
+   * @return the same as {@link #getSeed()}
+   * @deprecated use {@link #getSeed()}
+   */
+  @Deprecated
+  public long getSeed_() {
+    return getSeed();
   }
 
   /**
    * Returns the total weight of all items inserted into the sketch.
    * @return The total weight.
    */
-  public long getTotalWeight_() {
+  public long getTotalWeight() {
     return totalWeight_;
+  }
+
+  /**
+   * Returns the same as {@link #getTotalWeight()}.
+   * @return the same as {@link #getTotalWeight()}
+   * @deprecated use {@link #getTotalWeight()}
+   */
+  @Deprecated
+  public long getTotalWeight_() {
+    return getTotalWeight();
   }
 
   /**
@@ -327,10 +371,17 @@ public class CountMinSketch {
     updateLocations(getHashes(item), weight);
   }
 
+  // allocates the sketch array on first use
+  private long[] sketchArray() {
+    if (sketchArray_ == null) { sketchArray_ = new long[sketchArraySize_]; }
+    return sketchArray_;
+  }
+
   private void updateLocations(final long[] hashLocations, final long weight) {
+    final long[] sketchArray = sketchArray();
     totalWeight_ += weight > 0 ? weight : -weight;
     for (final long h : hashLocations) {
-      sketchArray_[(int) h] += weight;
+      sketchArray[(int) h] += weight;
     }
   }
 
@@ -370,6 +421,7 @@ public class CountMinSketch {
   }
 
   private long estimateAt(final long[] hashLocations) {
+    if (sketchArray_ == null) { return 0; }
     long res = sketchArray_[(int) hashLocations[0]];
     // Start from index 1 to avoid processing first element twice
     for (int i = 1; i < hashLocations.length; i++) {
@@ -380,71 +432,86 @@ public class CountMinSketch {
   }
 
   /**
-   * Returns the upper bound of the estimated frequency for the given item.
+   * Returns an upper bound of the frequency of the given item, which is the estimate itself.
+   * When every item has a nonnegative net frequency, collisions can only raise bucket counters,
+   * so the estimate is a deterministic upper bound on the true frequency.
+   * Streams with negative net item frequencies have no guaranteed upper bound.
    * @param item The item to estimate.
-   * @return Upper bound of estimated frequency.
+   * @return The estimated frequency.
    */
   public long getUpperBound(final long item) {
-    return getEstimate(item) + (long) (getRelativeError() * getTotalWeight_());
+    return getEstimate(item);
   }
 
   /**
-   * Returns the upper bound of the estimated frequency for the given item.
+   * Returns an upper bound of the frequency of the given item, which is the estimate itself.
+   * When every item has a nonnegative net frequency, collisions can only raise bucket counters,
+   * so the estimate is a deterministic upper bound on the true frequency.
+   * Streams with negative net item frequencies have no guaranteed upper bound.
    * @param item The item to estimate.
-   * @return Upper bound of estimated frequency.
+   * @return The estimated frequency.
    */
   public long getUpperBound(final String item) {
-    if ((item == null) || item.isEmpty()) {
-      return 0;
-    }
-
-    final byte[] strByte = item.getBytes(StandardCharsets.UTF_8);
-    return getUpperBound(strByte);
+    return getEstimate(item);
   }
 
   /**
-   * Returns the upper bound of the estimated frequency for the given item.
+   * Returns an upper bound of the frequency of the given item, which is the estimate itself.
+   * When every item has a nonnegative net frequency, collisions can only raise bucket counters,
+   * so the estimate is a deterministic upper bound on the true frequency.
+   * Streams with negative net item frequencies have no guaranteed upper bound.
    * @param item The item to estimate.
-   * @return Upper bound of estimated frequency.
+   * @return The estimated frequency.
    */
   public long getUpperBound(final byte[] item) {
-    if ((item == null) || (item.length == 0)) {
-      return 0;
-    }
-
-    return getEstimate(item) + (long)(getRelativeError() * getTotalWeight_());
+    return getEstimate(item);
   }
 
   /**
-   * Returns the lower bound of the estimated frequency for the given item.
+   * Returns the estimate minus {@code (long) (getRelativeError() * getTotalWeight())},
+   * clamped at zero. Nonpositive estimates are returned unchanged.
+   * When every item has a nonnegative net frequency, this lower bound holds for a given item
+   * with probability at least 1 - e<sup>-numHashes</sup>.
+   * Streams with negative net item frequencies have no guaranteed confidence bound.
    * @param item The item to estimate.
-   * @return Lower bound of estimated frequency.
+   * @return The lower bound or the unchanged nonpositive estimate.
    */
   public long getLowerBound(final long item) {
-    return getEstimate(item);
+    return lowerBoundFromEstimate(getEstimate(item));
   }
 
   /**
-   * Returns the lower bound of the estimated frequency for the given item.
+   * Returns the estimate minus {@code (long) (getRelativeError() * getTotalWeight())},
+   * clamped at zero. Nonpositive estimates are returned unchanged.
+   * When every item has a nonnegative net frequency, this lower bound holds for a given item
+   * with probability at least 1 - e<sup>-numHashes</sup>.
+   * Streams with negative net item frequencies have no guaranteed confidence bound.
    * @param item The item to estimate.
-   * @return Lower bound of estimated frequency.
+   * @return The lower bound or the unchanged nonpositive estimate.
    */
   public long getLowerBound(final String item) {
-    if ((item == null) || item.isEmpty()) {
-      return 0;
-    }
-
-    final byte[] strByte = item.getBytes(StandardCharsets.UTF_8);
-    return getLowerBound(strByte);
+    return lowerBoundFromEstimate(getEstimate(item));
   }
 
   /**
-   * Returns the lower bound of the estimated frequency for the given item.
+   * Returns the estimate minus {@code (long) (getRelativeError() * getTotalWeight())},
+   * clamped at zero. Nonpositive estimates are returned unchanged.
+   * When every item has a nonnegative net frequency, this lower bound holds for a given item
+   * with probability at least 1 - e<sup>-numHashes</sup>.
+   * Streams with negative net item frequencies have no guaranteed confidence bound.
    * @param item The item to estimate.
-   * @return Lower bound of estimated frequency.
+   * @return The lower bound or the unchanged nonpositive estimate.
    */
   public long getLowerBound(final byte[] item) {
-    return getEstimate(item);
+    return lowerBoundFromEstimate(getEstimate(item));
+  }
+
+  private long lowerBoundFromEstimate(final long estimate) {
+    if ((estimate <= 0) || (totalWeight_ <= 0)) {
+      return estimate;
+    }
+    final long error = (long) (getRelativeError() * totalWeight_);
+    return estimate > error ? estimate - error : 0;
   }
 
   /**
@@ -456,8 +523,8 @@ public class CountMinSketch {
       throw new SketchesException("Cannot merge a sketch with itself");
     }
 
-    final boolean acceptableConfig = (getNumBuckets_() == other.getNumBuckets_())
-        && (getNumHashes_() == other.getNumHashes_()) && (getSeed_() == other.getSeed_());
+    final boolean acceptableConfig = (getNumBuckets() == other.getNumBuckets())
+        && (getNumHashes() == other.getNumHashes()) && (getSeed() == other.getSeed());
 
     if (!acceptableConfig) {
       throw new SketchesException("Incompatible sketch configuration.");
@@ -467,31 +534,40 @@ public class CountMinSketch {
           + serialVersion_ + " and " + other.serialVersion_);
     }
 
-    for (int i = 0; i < sketchArray_.length; i++) {
-      sketchArray_[i] += other.sketchArray_[i];
+    if (other.sketchArray_ == null) { return; } // other is empty
+
+    final long[] sketchArray = sketchArray();
+    for (int i = 0; i < sketchArraySize_; i++) {
+      sketchArray[i] += other.sketchArray_[i];
     }
 
-    totalWeight_ += other.getTotalWeight_();
+    totalWeight_ += other.getTotalWeight();
   }
 
   /**
-   * Returns the serialized size in bytes.
+   * Returns the size of the serialized sketch in bytes. The largest sketches do not fit in a byte array,
+   * so this can be more than {@link #toByteArray()} can return.
+   * @return the size of the serialized sketch in bytes
    */
-  private int getSerializedSizeBytes() {
+  public long getSerializedSizeBytes() {
     final int preambleBytes = Family.COUNTMIN.getMinPreLongs() * Long.BYTES;
     if (isEmpty()) {
       return preambleBytes;
     }
-    return preambleBytes + Long.BYTES + (sketchArray_.length * Long.BYTES);
+    return preambleBytes + Long.BYTES + ((long) sketchArraySize_ * Long.BYTES);
   }
 
   /**
    * Returns the sketch as a byte array.
    * @return the result byte array
+   * @throws SketchesStateException if the serialized sketch is too large for a byte array
    */
   public byte[] toByteArray() {
-    final int serializedSizeBytes = getSerializedSizeBytes();
-    final byte[] bytes = new byte[serializedSizeBytes];
+    final long serializedSizeBytes = getSerializedSizeBytes();
+    if (serializedSizeBytes > (Integer.MAX_VALUE - 8)) {
+      throw new SketchesStateException("The sketch is too large for a byte array: " + serializedSizeBytes + " bytes");
+    }
+    final byte[] bytes = new byte[(int) serializedSizeBytes];
     final PositionalSegment posSeg = PositionalSegment.wrap(MemorySegment.ofArray(bytes));
 
     // Long 0
@@ -519,7 +595,7 @@ public class CountMinSketch {
 
     posSeg.setLong(totalWeight_);
 
-    for (final long w: sketchArray_) {
+    for (final long w: sketchArray()) {
       posSeg.setLong(w);
     }
 
@@ -581,10 +657,35 @@ public class CountMinSketch {
     final long w = posSeg.getLong();
     cms.totalWeight_ = w;
 
-    for (int i = 0; i < cms.sketchArray_.length; i++) {
-      cms.sketchArray_[i] = posSeg.getLong();
+    final long[] sketchArray = cms.sketchArray();
+    for (int i = 0; i < sketchArray.length; i++) {
+      sketchArray[i] = posSeg.getLong();
     }
 
     return cms;
+  }
+
+  /**
+   * Returns a summary of this sketch.
+   * @return a summary of this sketch
+   */
+  @Override
+  public String toString() {
+    int filled = 0;
+    if (sketchArray_ != null) {
+      for (final long count : sketchArray_) {
+        if (count != 0) { filled++; }
+      }
+    }
+    final StringBuilder sb = new StringBuilder();
+    sb.append("### CountMinSketch SUMMARY:").append(LS);
+    sb.append("   Num hashes     : ").append(numHashes_).append(LS);
+    sb.append("   Num buckets    : ").append(numBuckets_).append(LS);
+    sb.append("   Total weight   : ").append(totalWeight_).append(LS);
+    sb.append("   Capacity bins  : ").append(sketchArraySize_).append(LS);
+    sb.append("   Filled bins    : ").append(filled).append(LS);
+    sb.append("   Pct filled     : ").append(String.format("%.3f", (filled * 100.0) / sketchArraySize_)).append("%").append(LS);
+    sb.append("### END SKETCH SUMMARY").append(LS);
+    return sb.toString();
   }
 }

@@ -35,6 +35,7 @@ import static org.testng.Assert.fail;
 
 import java.lang.foreign.MemorySegment;
 
+import org.apache.datasketches.common.ArrayOfBooleansSerDe;
 import org.apache.datasketches.common.ArrayOfLongsSerDe;
 import org.apache.datasketches.common.ArrayOfStringsSerDe;
 import org.apache.datasketches.common.ArrayOfUtf16StringsSerDe;
@@ -44,6 +45,22 @@ import org.testng.Assert;
 import org.testng.annotations.Test;
 
 public class ItemsSketchTest {
+
+  @Test
+  public void serializedSize() {
+    final ArrayOfStringsSerDe strings = new ArrayOfStringsSerDe();
+    final ArrayOfUtf16StringsSerDe utf16 = new ArrayOfUtf16StringsSerDe();
+    final ArrayOfBooleansSerDe booleans = new ArrayOfBooleansSerDe();
+    final FrequentItemsSketch<String> sketch = new FrequentItemsSketch<>(16);
+    final FrequentItemsSketch<Boolean> bits = new FrequentItemsSketch<>(16);
+    for (int i = 0; i < 200; i++) {
+      assertEquals(sketch.getSerializedSizeBytes(strings), sketch.toByteArray(strings).length);
+      assertEquals(sketch.getSerializedSizeBytes(utf16), sketch.toByteArray(utf16).length);
+      assertEquals(bits.getSerializedSizeBytes(booleans), bits.toByteArray(booleans).length);
+      sketch.update("item é " + (i * i));
+      bits.update((i % 3) == 0);
+    }
+  }
 
   @Test
   public void empty() {
@@ -98,7 +115,8 @@ public class ItemsSketchTest {
     FrequentItemsSketch.Row<String>[] items = sketch.getFrequentItems(ErrorType.NO_FALSE_POSITIVES);
     Assert.assertEquals(items.length, 4);
 
-    items = sketch.getFrequentItems(3, ErrorType.NO_FALSE_POSITIVES);
+    // Threshold is exclusive: b (count 3) is above 2, c (count 2) is not.
+    items = sketch.getFrequentItems(2, ErrorType.NO_FALSE_POSITIVES);
     Assert.assertEquals(items.length, 1);
     Assert.assertEquals(items[0].getItem(), "b");
 
@@ -537,6 +555,24 @@ public class ItemsSketchTest {
       try { FrequentItemsSketch.getInstance(MemorySegment.ofArray(b), new ArrayOfLongsSerDe()); fail(); }
       catch (final SketchesArgumentException e) { }
     }
+  }
+
+  @Test
+  public void checkThresholdIsExclusive() {
+    // Room for 6 items (0.75 * 8): the 7th distinct item purges all counts of 1, so the max error is 1.
+    final FrequentItemsSketch<Long> sketch = new FrequentItemsSketch<>(8);
+    for (long item = 1; item <= 8; item++) {
+      sketch.update(item);
+    }
+    assertEquals(sketch.getMaximumError(), 1);
+    assertEquals(sketch.getLowerBound(8L), 1);
+    // Lower bound 1 is not above max error 1, so NO_FALSE_POSITIVES drops item 8.
+    assertEquals(sketch.getFrequentItems(ErrorType.NO_FALSE_POSITIVES).length, 0);
+    // Upper bound 2 is above threshold 1 but not above threshold 2.
+    assertEquals(sketch.getFrequentItems(2, ErrorType.NO_FALSE_NEGATIVES).length, 0);
+    final Row<Long>[] rows = sketch.getFrequentItems(1, ErrorType.NO_FALSE_NEGATIVES);
+    assertEquals(rows.length, 1);
+    assertEquals((long) rows[0].getItem(), 8L);
   }
 
 }

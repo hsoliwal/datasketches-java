@@ -43,6 +43,9 @@ import static org.apache.datasketches.frequencies.PreambleUtil.insertPreLongs;
 import static org.apache.datasketches.frequencies.PreambleUtil.insertSerVer;
 import static org.apache.datasketches.frequencies.Util.LG_MIN_MAP_SIZE;
 import static org.apache.datasketches.frequencies.Util.SAMPLE_SIZE;
+import static org.apache.datasketches.frequencies.Util.checkCounts;
+import static org.apache.datasketches.frequencies.Util.checkLgMaxMapSize;
+import static org.apache.datasketches.frequencies.Util.checkOffset;
 import static org.apache.datasketches.frequencies.Util.checkMapSizes;
 import static org.apache.datasketches.frequencies.Util.checkStreamWeight;
 
@@ -267,6 +270,7 @@ public class FrequentItemsSketch<T> {
           "Possible Corruption: Empty flag does not match PreLongs: flags "
             + extractFlags(pre0) + ", preLongs " + preLongs);
     }
+    checkLgMaxMapSize(lgMaxMapSize);                    //Byte 3
 
     if (preLongsEq1) { //empty is determined by PreLongs
       return new FrequentItemsSketch<>(lgMaxMapSize, LG_MIN_MAP_SIZE);
@@ -291,6 +295,8 @@ public class FrequentItemsSketch<T> {
     final long[] countArray = new long[activeItems];
 
     MemorySegment.copy(srcSeg, JAVA_LONG_UNALIGNED, preBytes, countArray, 0, activeItems);
+    checkCounts(countArray, preArr[2]);
+    checkOffset(preArr[3], preArr[2]);
 
     //Get itemArray
     final int itemsOffset = preBytes + (Long.BYTES * activeItems);
@@ -467,6 +473,10 @@ public class FrequentItemsSketch<T> {
    * This function merges the other sketch into this one.
    * The other sketch may be of a different size.
    *
+   * <p>If this throws, for example because there is not enough memory, this sketch may contain only some of the
+   * items of the other sketch. It is still valid: its estimates and error bounds hold for its own stream and the
+   * items that were merged. Merging the other sketch again would count those items twice.</p>
+   *
    * @param other sketch of this class
    * @return a sketch whose estimates are within the guarantees of the
    * largest error tolerance of the two merged sketches.
@@ -477,10 +487,12 @@ public class FrequentItemsSketch<T> {
     final long streamLen = streamWeight + other.streamWeight; //capture before merge
 
     final ReversePurgeItemHashMap.Iterator<T> iter = other.hashMap.iterator();
+    //Both first, so that the error bound holds and offset <= streamWeight even if an update throws.
+    streamWeight += other.offset;
+    offset += other.offset;
     while (iter.next()) { //this may add to offset during rebuilds
       this.update(iter.getKey(), iter.getValue());
     }
-    offset += other.offset;
     streamWeight = streamLen; //corrected streamWeight
     return this;
   }
@@ -496,6 +508,19 @@ public class FrequentItemsSketch<T> {
   }
 
   //Serialization
+
+  /**
+   * Returns the size of a byte array representation of this sketch.
+   * @param serDe an instance of ArrayOfItemsSerDe
+   * @return the length of a byte array representation of this sketch
+   */
+  public long getSerializedSizeBytes(final ArrayOfItemsSerDe<T> serDe) {
+    if (isEmpty()) { return 8; }
+    final int activeItems = getNumActiveItems();
+    //a purge may have removed all items
+    final int itemBytes = (activeItems > 0) ? serDe.sizeOf(hashMap.getActiveKeys()) : 0;
+    return ((long) (Family.FREQUENCY.getMaxPreLongs() + activeItems) << 3) + itemBytes;
+  }
 
   /**
    * Returns a byte array representation of this sketch
@@ -603,20 +628,27 @@ public class FrequentItemsSketch<T> {
     if (count < 0) {
       throw new SketchesArgumentException("Count may not be negative");
     }
-    streamWeight += count;
-    hashMap.adjustOrPutValue(item, count);
+    final int added = hashMap.adjustOrPutValue(item, count);
 
     if (getNumActiveItems() > curMapCap) { //over the threshold, we need to do something
-      if (hashMap.getLgLength() < lgMaxMapSize) { //below tgt size, we can grow
-        hashMap.resize(2 * hashMap.getLength());
-        curMapCap = hashMap.getCapacity();
-      } else { //At tgt size, must purge
-        offset += hashMap.purge(sampleSize);
-        if (getNumActiveItems() > getMaximumMapCapacity()) {
-          throw new SketchesStateException("Purge did not reduce active items.");
+      boolean done = false;
+      try {
+        if (hashMap.getLgLength() < lgMaxMapSize) { //below tgt size, we can grow
+          hashMap.resize(2 * hashMap.getLength());
+          curMapCap = hashMap.getCapacity();
+        } else { //At tgt size, must purge
+          offset += hashMap.purge(sampleSize);
         }
+        done = true;
+      } finally {
+        //if that failed, leave the sketch as it was before this update
+        if (!done && (added >= 0)) { hashMap.removeLastAdded(added); }
+      }
+      if (getNumActiveItems() > getMaximumMapCapacity()) {
+        throw new SketchesStateException("Purge did not reduce active items.");
       }
     }
+    streamWeight += count;
   }
 
   /**
@@ -730,7 +762,7 @@ public class FrequentItemsSketch<T> {
         final long est = getEstimate(iter.getKey());
         final long ub = getUpperBound(iter.getKey());
         final long lb = getLowerBound(iter.getKey());
-        if (ub >= threshold) {
+        if (ub > threshold) {
           final Row<T> row = new Row<>(iter.getKey(), est, ub, lb);
           rowList.add(row);
         }
@@ -740,7 +772,7 @@ public class FrequentItemsSketch<T> {
         final long est = getEstimate(iter.getKey());
         final long ub = getUpperBound(iter.getKey());
         final long lb = getLowerBound(iter.getKey());
-        if (lb >= threshold) {
+        if (lb > threshold) {
           final Row<T> row = new Row<>(iter.getKey(), est, ub, lb);
           rowList.add(row);
         }
